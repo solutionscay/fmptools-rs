@@ -103,10 +103,11 @@ impl<'a> File<'a> {
     /// Sequential pass over the sector headers: the leaf blocks in chain order
     /// (0-based block indexes).
     pub fn leaf_chain(&self) -> Vec<usize> {
-        self.leaves().collect()
+        let mut chain = self.leaves();
+        std::iter::from_fn(|| chain.next(self)).collect()
     }
 
-    pub(crate) fn leaves(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn leaves(&self) -> LeafChain {
         let mut next = 2usize;
         for i in 1..self.num_blocks {
             let s = self.sector(i);
@@ -115,21 +116,7 @@ impl<'a> File<'a> {
                 break;
             }
         }
-        let mut visited = vec![0u64; self.num_blocks.div_ceil(64)];
-        std::iter::from_fn(move || {
-            let block = next.checked_sub(1)?;
-            if block >= self.num_blocks {
-                return None;
-            }
-            let bit = 1 << (block % 64);
-            let word = &mut visited[block / 64];
-            if *word & bit != 0 {
-                return None;
-            }
-            *word |= bit;
-            next = self.next_block(block);
-            Some(block)
-        })
+        LeafChain { next, visited: vec![0u64; self.num_blocks.div_ceil(64)] }
     }
 
     pub(crate) fn next_block(&self, block: usize) -> usize {
@@ -153,6 +140,29 @@ impl<'a> File<'a> {
                 Ok(events)
             })
             .collect()
+    }
+}
+
+// The cursor holds no mapped slices between batches.
+pub(crate) struct LeafChain {
+    next: usize,
+    visited: Vec<u64>,
+}
+
+impl LeafChain {
+    pub(crate) fn next(&mut self, file: &File<'_>) -> Option<usize> {
+        let block = self.next.checked_sub(1)?;
+        if block >= file.num_blocks {
+            return None;
+        }
+        let bit = 1 << (block % 64);
+        let word = &mut self.visited[block / 64];
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
+        self.next = file.next_block(block);
+        Some(block)
     }
 }
 

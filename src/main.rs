@@ -1,7 +1,7 @@
 // fmptools-rs command line tool. A Rust port of the fmp2sqlite and fmp2json
 // tools of FMP Tools, Copyright (c) 2020 Evan Miller. MIT License.
 
-use fmptools::export::{BoxError, Format};
+use fmptools::export::{export_file, Format};
 use std::io::IsTerminal;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -117,10 +117,11 @@ fn main() -> ExitCode {
     }
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().expect("thread pool");
+    let progress = std::io::stderr().is_terminal();
     let failures: usize = pool.install(|| {
         targets
             .par_iter()
-            .map(|(input, out)| match export(format, input, out) {
+            .map(|(input, out)| match export_file(input, format, out, progress) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("{}: {e}", input.display());
@@ -156,9 +157,4 @@ fn collect_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect();
     v.sort();
     Ok(v)
-}
-
-fn export(format: Format, input: &Path, out: &Path) -> Result<(), BoxError> {
-    let map = fmptools::map_file(input)?;
-    fmptools::export::export(&map, format, out, std::io::stderr().is_terminal())
 }

@@ -138,46 +138,84 @@ impl Blocks {
     }
 }
 
+enum Image<'a> {
+    Borrowed(&'a [u8]),
+    Mapped(memmap2::Mmap),
+}
+
+impl Image<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Mapped(map) => map,
+        }
+    }
+
+    fn release_pages(&mut self) {
+        #[cfg(unix)]
+        if let Self::Mapped(map) = self {
+            // SAFETY: exclusive access, no slices into the map survive this
+            // call. The read-only file is unchanged, so faults reload its bytes.
+            unsafe {
+                let _ = map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+            }
+        }
+    }
+}
+
 struct TableIndex<'a> {
-    file: File<'a>,
+    image: Image<'a>,
     tables: Vec<(u32, Vec<u8>, Blocks)>,
 }
 
 impl<'a> TableIndex<'a> {
-    fn scan(data: &'a [u8]) -> Result<Self, Error> {
-        let file = File::open(data)?;
+    fn scan(mut image: Image<'a>) -> Result<Self, Error> {
+        let mut chain = File::open(image.bytes())?.leaves();
         let mut catalog = Vec::new();
         let mut blocks = HashMap::<u32, Blocks>::new();
-        for (position, block) in file.leaves().enumerate() {
-            // Visible top keys are nondecreasing within each block.
-            let mut previous = None;
-            file.visit_block(block, |ev| {
-                let key = ev.path[0];
-                if key == 3 {
-                    catalog.push(ev);
-                } else if previous != Some(key) {
-                    blocks.entry(key).or_default().record(position, block);
-                    previous = Some(key);
-                }
-            })?;
+        let mut position = 0;
+        // Release mapped pages every 64 MiB of leaves, even if the host
+        // has enough free RAM to keep the entire input resident.
+        'scan: loop {
+            let file = File::open(image.bytes())?;
+            for _ in 0..16_384 {
+                let Some(block) = chain.next(&file) else {
+                    break 'scan;
+                };
+                // Visible top keys are nondecreasing within each block.
+                let mut previous = None;
+                file.visit_block(block, |ev| {
+                    let key = ev.path[0];
+                    if key == 3 {
+                        catalog.push(ev);
+                    } else if previous != Some(key) {
+                        blocks.entry(key).or_default().record(position, block);
+                        previous = Some(key);
+                    }
+                })?;
+                position += 1;
+            }
+            image.release_pages();
         }
-        let tables = list_tables(data, &catalog)
+        let tables = list_tables(image.bytes(), &catalog)
             .into_iter()
             .map(|(index, name)| {
                 let leaves = blocks.remove(&(index + 128)).unwrap_or_default();
                 (index, name, leaves)
             })
             .collect();
-        Ok(Self { file, tables })
+        image.release_pages();
+        Ok(Self { image, tables })
     }
 
-    fn decode(&self, i: usize) -> Result<Table, Error> {
+    fn decode(&mut self, i: usize) -> Result<Table, Error> {
         let (index, name, blocks) = &self.tables[i];
-        let mut reader = Reader::new(self.file.data);
+        let file = File::open(self.image.bytes())?;
+        let mut reader = Reader::new(file.data);
         // Bound temporary events even for a single large table. Restore chain
         // order before replay so values can span blocks and batches.
         let mut leaves = blocks.runs.iter().flat_map(|run| {
-            std::iter::successors(Some(run.first), |&b| self.file.next_block(b).checked_sub(1))
+            std::iter::successors(Some(run.first), |&b| file.next_block(b).checked_sub(1))
                 .take(run.len)
         });
         loop {
@@ -185,26 +223,31 @@ impl<'a> TableIndex<'a> {
             if batch.is_empty() {
                 break;
             }
-            let events: Result<Vec<_>, Error> = batch.par_iter().map(|&block| {
-                let mut events = Vec::new();
-                self.file.visit_block(block, |ev| {
-                    if ev.path[0] == index + 128 {
-                        events.push(ev);
-                    }
-                })?;
-                Ok(events)
-            }).collect();
+            let events: Result<Vec<_>, Error> = batch
+                .par_iter()
+                .map(|&block| {
+                    let mut events = Vec::new();
+                    file.visit_block(block, |ev| {
+                        if ev.path[0] == index + 128 {
+                            events.push(ev);
+                        }
+                    })?;
+                    Ok(events)
+                })
+                .collect();
             for ev in events?.into_iter().flatten() {
                 reader.process(&ev);
             }
         }
-        Ok(reader.finish(*index, name.clone()))
+        let table = reader.finish(*index, name.clone());
+        self.image.release_pages();
+        Ok(table)
     }
 }
 
 /// Collect all tables for callers that need the complete database image.
 pub fn read_tables(data: &[u8]) -> Result<Vec<Table>, Error> {
-    let index = TableIndex::scan(data)?;
+    let mut index = TableIndex::scan(Image::Borrowed(data))?;
     (0..index.tables.len()).map(|i| index.decode(i)).collect()
 }
 

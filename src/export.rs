@@ -18,8 +18,9 @@ pub enum Format {
 }
 
 /// Export one mapped database without collecting its decoded tables.
-pub fn export(data: &[u8], format: Format, out: &Path, progress: bool) -> Result<(), BoxError> {
-    let source = Source::Stream(TableIndex::scan(data)?, progress);
+pub fn export_file(input: &Path, format: Format, out: &Path, progress: bool) -> Result<(), BoxError> {
+    let map = crate::map_file(input)?;
+    let source = Source::Stream(TableIndex::scan(crate::Image::Mapped(map))?, progress);
     match format {
         Format::Sqlite => sqlite(source, out),
         Format::Json => json(source, out),
@@ -51,7 +52,7 @@ impl Source<'_> {
                     write(i, t)?;
                 }
             }
-            Self::Stream(index, progress) => {
+            Self::Stream(mut index, progress) => {
                 let total = index.tables.len();
                 if total == 0 {
                     return Ok(());
@@ -195,6 +196,7 @@ fn json(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
         }
         g.array_close();
         g.map_close();
+        g.drain_to(&mut w, CHUNK)?;
         Ok(())
     })?;
     g.array_close();
