@@ -1,8 +1,8 @@
 // fmptools-rs command line tool. A Rust port of the fmp2sqlite and fmp2json
 // tools of FMP Tools, Copyright (c) 2020 Evan Miller. MIT License.
 
-use fmptools::export::{write_csv, write_json, write_sqlite, BoxError};
-use fmptools::{map_file, read_tables};
+use fmptools::export::{BoxError, Format};
+use std::io::IsTerminal;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,13 +22,6 @@ INPUT is a file or a folder (its .fmp12 and .fp7 files are used).
   -h, --help         Show this help.
 
 Output files that exist are replaced. CSV gives one <table>.csv per table.";
-
-#[derive(Clone, Copy, PartialEq)]
-enum Format {
-    Sqlite,
-    Json,
-    Csv,
-}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -166,11 +159,6 @@ fn collect_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 fn export(format: Format, input: &Path, out: &Path) -> Result<(), BoxError> {
-    let map = map_file(input)?;
-    let tables = read_tables(&map)?;
-    match format {
-        Format::Sqlite => write_sqlite(&tables, out),
-        Format::Json => write_json(&tables, out),
-        Format::Csv => write_csv(&tables, out),
-    }
+    let map = fmptools::map_file(input)?;
+    fmptools::export::export(&map, format, out, std::io::stderr().is_terminal())
 }
