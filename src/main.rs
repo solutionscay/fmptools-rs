@@ -1,9 +1,9 @@
 // fmptools-rs command line tool. A Rust port of the fmp2sqlite and fmp2json
 // tools of FMP Tools, Copyright (c) 2020 Evan Miller. MIT License.
 
-use fmptools::{json::Gen, map_file, read_tables, Table};
+use fmptools::export::{write_csv, write_json, write_sqlite, BoxError};
+use fmptools::{map_file, read_tables};
 use rayon::prelude::*;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -165,8 +165,6 @@ fn collect_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(v)
 }
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
 fn export(format: Format, input: &Path, out: &Path) -> Result<(), BoxError> {
     let map = map_file(input)?;
     let tables = read_tables(&map)?;
@@ -174,169 +172,5 @@ fn export(format: Format, input: &Path, out: &Path) -> Result<(), BoxError> {
         Format::Sqlite => write_sqlite(&tables, out),
         Format::Json => write_json(&tables, out),
         Format::Csv => write_csv(&tables, out),
-    }
-}
-
-/// Same document as fmp2json.
-fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    let mut w: Box<dyn Write> = if out == Path::new("-") {
-        Box::new(std::io::stdout().lock())
-    } else {
-        Box::new(std::fs::File::create(out)?)
-    };
-    const CHUNK: usize = 1 << 20;
-    let mut buf = Vec::with_capacity(CHUNK + 4096);
-    let mut g = Gen::new(&mut buf);
-    g.array_open();
-    for t in tables {
-        g.map_open();
-        g.string(b"name");
-        g.string(&t.name);
-        g.string(b"columns");
-        g.array_open();
-        for c in &t.columns {
-            g.map_open();
-            g.string(b"name");
-            g.string(&c.name);
-            g.map_close();
-        }
-        g.array_close();
-        g.string(b"values");
-        g.array_open();
-        let mut last_row = 0;
-        for v in &t.values {
-            if v.row != last_row {
-                if last_row != 0 {
-                    g.map_close();
-                }
-                g.map_open();
-                g.drain_to(&mut w, CHUNK)?;
-            }
-            g.string(&t.value_columns[v.column as usize].name);
-            g.string(t.text_of(v));
-            last_row = v.row;
-        }
-        if last_row != 0 {
-            g.map_close();
-        }
-        g.array_close();
-        g.map_close();
-    }
-    g.array_close();
-    g.drain_to(&mut w, 0)?;
-    w.flush()?;
-    Ok(())
-}
-
-/// Same tables and rows as fmp2sqlite: every column is TEXT, spaces in
-/// column names become '_'. All inserts go in one transaction.
-fn write_sqlite(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    if out.exists() {
-        std::fs::remove_file(out)?;
-    }
-    let db = rusqlite::Connection::open(out)?;
-    db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = 0; BEGIN;")?;
-    for t in tables {
-        if t.columns.is_empty() {
-            eprintln!("Skipping table \"{}\": no columns", t.name_str());
-            continue;
-        }
-        let name = t.name_str();
-        let cols: Vec<String> = t.columns.iter().map(|c| c.name_str().replace(' ', "_")).collect();
-        let create = format!(
-            "CREATE TABLE \"{name}\" ({});",
-            cols.iter().map(|c| format!("\"{c}\" TEXT")).collect::<Vec<_>>().join(", ")
-        );
-        let insert = format!(
-            "INSERT INTO \"{name}\" ({}) VALUES ({});",
-            cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),
-            t.columns.iter().map(|c| format!("?{}", c.index)).collect::<Vec<_>>().join(", ")
-        );
-        db.execute_batch(&create)?;
-        let mut stmt = db.prepare(&insert)?;
-        let mut last_row = 0;
-        for v in &t.values {
-            if v.row != last_row && last_row > 0 {
-                stmt.raw_execute()?;
-                stmt.clear_bindings();
-            }
-            let raw = t.text_of(v);
-            let text = std::str::from_utf8(raw)
-                .map(std::borrow::Cow::Borrowed)
-                .unwrap_or_else(|_| String::from_utf8_lossy(raw));
-            stmt.raw_bind_parameter(v.column as usize + 1, text.as_ref())?;
-            last_row = v.row;
-        }
-        if last_row > 0 {
-            stmt.raw_execute()?;
-        }
-    }
-    db.execute_batch("COMMIT;")?;
-    Ok(())
-}
-
-/// One CSV file per table: a header of column names, then one line per row.
-fn write_csv(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    std::fs::create_dir_all(out)?;
-    for t in tables {
-        let fname: String = t
-            .name_str()
-            .chars()
-            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
-            .collect();
-        let mut buf = Vec::new();
-        // map column index -> position in the header
-        let mut pos = vec![usize::MAX; t.value_columns.len()];
-        for (i, c) in t.columns.iter().enumerate() {
-            pos[c.index as usize - 1] = i;
-            if i > 0 {
-                buf.push(b',');
-            }
-            csv_field(&mut buf, &c.name);
-        }
-        buf.extend_from_slice(b"\r\n");
-        let mut row: Vec<Option<&[u8]>> = vec![None; t.columns.len()];
-        let mut last_row = 0;
-        let flush = |buf: &mut Vec<u8>, row: &mut Vec<Option<&[u8]>>| {
-            for (i, v) in row.iter_mut().enumerate() {
-                if i > 0 {
-                    buf.push(b',');
-                }
-                if let Some(v) = v.take() {
-                    csv_field(buf, v);
-                }
-            }
-            buf.extend_from_slice(b"\r\n");
-        };
-        for v in &t.values {
-            if v.row != last_row && last_row != 0 {
-                flush(&mut buf, &mut row);
-            }
-            let p = pos[v.column as usize];
-            if p != usize::MAX {
-                row[p] = Some(t.text_of(v));
-            }
-            last_row = v.row;
-        }
-        if last_row != 0 {
-            flush(&mut buf, &mut row);
-        }
-        std::fs::write(out.join(format!("{fname}.csv")), &buf)?;
-    }
-    Ok(())
-}
-
-fn csv_field(buf: &mut Vec<u8>, s: &[u8]) {
-    if s.iter().any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
-        buf.push(b'"');
-        for &b in s {
-            if b == b'"' {
-                buf.push(b'"');
-            }
-            buf.push(b);
-        }
-        buf.push(b'"');
-    } else {
-        buf.extend_from_slice(s);
     }
 }

@@ -17,6 +17,17 @@ With more than one input (or a folder), `-o` is an output folder and each
 input gives `<name>.db`, `<name>.json` or `<name>/`. `-j N` sets the number of
 threads; the default is all cores.
 
+## Names that collide
+
+SQLite compares names without case, and the SQLite export writes spaces as
+`_`. So `Name`, `name` and `NAME` collide, and so do `First Name` and
+`First_Name`. fmp2sqlite stops with "duplicate column name" or "table already
+exists" on such names. This port keeps the first name as it is and gives the
+next ones the first free suffix: `name_2`, `NAME_3`. All three exports use
+these names: SQLite tables and columns, CSV headers and file names, and the
+JSON table names, column lists and row keys. Files without collisions export
+exactly as before.
+
 ## How it works
 
 1. The file is memory-mapped (memmap2).

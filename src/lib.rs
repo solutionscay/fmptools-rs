@@ -9,6 +9,7 @@
 //! fmptools (in parallel over tables), and the text conversion of the values
 //! runs in parallel at the end.
 
+pub mod export;
 pub mod format;
 pub mod json;
 pub mod scsu;
@@ -407,4 +408,123 @@ fn read_table(data: &[u8], index: u32, name: Vec<u8>, evs: &[&Event]) -> Table {
     }
     let named: Vec<Column> = columns.iter().filter(|c| c.index != 0).cloned().collect();
     Table { index, name, columns: named, value_columns: columns, values, text }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use format::Event;
+
+    struct Builder {
+        data: Vec<u8>,
+        events: Vec<Event>,
+    }
+
+    impl Builder {
+        /// Add a REF_SIMPLE chunk at `path` whose data is `text` as stored on disk.
+        fn chunk(&mut self, path: &[u32], key: u16, text: &str) {
+            let off = self.data.len();
+            self.data.extend(text.bytes().map(|b| b ^ XOR));
+            let mut ev = Event {
+                path: [0; 5],
+                plen: [1; 5],
+                level: path.len() as u8,
+                typ: T_REF_SIMPLE,
+                code: 0x06,
+                ref_simple: key,
+                segment: 0,
+                data_off: off,
+                data_len: text.len() as u32,
+            };
+            ev.path[..path.len()].copy_from_slice(path);
+            self.events.push(ev);
+        }
+    }
+
+    /// Two tables whose names differ only by case; the first has columns
+    /// that collide exactly, by case, and by space vs '_'.
+    fn tables() -> Vec<Table> {
+        let mut b = Builder { data: Vec::new(), events: Vec::new() };
+        b.chunk(&[3, 16, 5, 129], 16, "People");
+        b.chunk(&[3, 16, 5, 130], 16, "people");
+        for (i, n) in ["Name", "name", "First Name", "First_Name"].iter().enumerate() {
+            b.chunk(&[129, 3, 5, i as u32 + 1], 16, n);
+        }
+        for row in 1..=2u32 {
+            for col in 1..=4u16 {
+                b.chunk(&[129, 5, row], col, &format!("r{row}c{col}"));
+            }
+        }
+        b.chunk(&[130, 3, 5, 1], 16, "A");
+        b.chunk(&[130, 5, 1], 1, "x");
+
+        let catalog: Vec<&Event> = b.events.iter().filter(|e| e.path[0] == 3).collect();
+        list_tables(&b.data, &catalog)
+            .into_iter()
+            .map(|(index, name)| {
+                let evs: Vec<&Event> = b.events.iter().filter(|e| e.path[0] == index + 128).collect();
+                read_table(&b.data, index, name, &evs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_names_end_to_end() {
+        let tables = tables();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].columns.len(), 4);
+        assert_eq!(tables[0].values.len(), 8);
+
+        let dir = std::env::temp_dir().join(format!("fmptools-rs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // SQLite: unique table and column names, no value lost
+        let db_path = dir.join("t.db");
+        export::write_sqlite(&tables, &db_path).unwrap();
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(names, ["People", "people_2"]);
+        let cols: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('People')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(cols, ["Name", "name_2", "First_Name", "First_Name_2"]);
+        let row2: (String, String, String, String) = db
+            .query_row("SELECT * FROM People WHERE rowid = 2", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row2, ("r2c1".into(), "r2c2".into(), "r2c3".into(), "r2c4".into()));
+        let x: String = db.query_row("SELECT A FROM people_2", [], |r| r.get(0)).unwrap();
+        assert_eq!(x, "x");
+        drop(db);
+
+        // JSON: one key per field in each row, names as in the column list
+        let json_path = dir.join("t.json");
+        export::write_json(&tables, &json_path).unwrap();
+        let json = std::fs::read_to_string(&json_path).unwrap();
+        for key in ["\"Name\": \"r1c1\"", "\"name_2\": \"r1c2\"", "\"First Name\": \"r1c3\"", "\"First_Name_2\": \"r1c4\""] {
+            assert!(json.contains(key), "missing {key}");
+        }
+        assert!(json.contains("\"name\": \"people_2\""));
+        assert!(!json.contains("\"name\": \"r1c2\""));
+
+        // CSV: same names in the header, one file per table
+        let csv_dir = dir.join("csv");
+        export::write_csv(&tables, &csv_dir).unwrap();
+        let csv = std::fs::read_to_string(csv_dir.join("People.csv")).unwrap();
+        assert_eq!(csv, "Name,name_2,First Name,First_Name_2\r\nr1c1,r1c2,r1c3,r1c4\r\nr2c1,r2c2,r2c3,r2c4\r\n");
+        assert!(csv_dir.join("people_2.csv").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
