@@ -1,0 +1,23 @@
+[package]
+name = "fmptools-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Concurrent reader for FileMaker .fmp12/.fp7 files, a Rust port of fmptools"
+license = "MIT"
+
+[lib]
+name = "fmptools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fmptools"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
