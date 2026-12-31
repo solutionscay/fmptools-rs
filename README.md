@@ -15,7 +15,8 @@ output of `fmp2sqlite` and `fmp2json` 0.2.3.
 
 With more than one input (or a folder), `-o` is an output folder and each
 input gives `<name>.db`, `<name>.json` or `<name>/`. `-j N` sets the number of
-threads; the default is all cores.
+threads; the default is all cores. When stderr is a terminal, each completed
+table shows its name, row count and position in the file.
 
 ## Names that collide
 
@@ -31,18 +32,15 @@ exactly as before.
 ## How it works
 
 1. The file is memory-mapped (memmap2).
-2. One sequential pass reads the sector headers and finds the chain of leaf
-   blocks.
-3. The leaf blocks are decoded in parallel (rayon). Each block gives a short
-   list of the chunks that carry table names, column names and values.
-4. Each table replays its chunks through the fmptools value state machine;
-   tables run in parallel.
-5. The SCSU text of the values is decoded in parallel.
-6. Several input files are processed at the same time.
+2. One pass over the leaf chain reads the catalog and records the runs of
+   blocks for each table. A block can belong to more than one table.
+3. The reader decodes blocks in parallel batches. It processes the events in
+   chain order and converts the SCSU text in parallel.
+4. The writer exports one table while the reader decodes the next table.
+   Each SQLite file uses one transaction.
 
-fmptools walks the whole block chain once for the table list and twice for
-each table, and fmp2sqlite commits each row on its own. This port walks the
-chain once and writes each SQLite file in one transaction.
+Several input files can run at the same time. The two-table limit applies
+to each file. The library function `read_tables` still returns all tables.
 
 ## Not supported
 

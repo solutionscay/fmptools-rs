@@ -103,6 +103,11 @@ impl<'a> File<'a> {
     /// Sequential pass over the sector headers: the leaf blocks in chain order
     /// (0-based block indexes).
     pub fn leaf_chain(&self) -> Vec<usize> {
+        let mut chain = self.leaves();
+        std::iter::from_fn(|| chain.next(self)).collect()
+    }
+
+    pub(crate) fn leaves(&self) -> LeafChain {
         let mut next = 2usize;
         for i in 1..self.num_blocks {
             let s = self.sector(i);
@@ -111,17 +116,15 @@ impl<'a> File<'a> {
                 break;
             }
         }
-        let mut visited = vec![false; self.num_blocks];
-        let mut chain = Vec::new();
-        loop {
-            if next == 0 || next - 1 >= self.num_blocks || visited[next - 1] {
-                break;
-            }
-            visited[next - 1] = true;
-            chain.push(next - 1);
-            next = be32(self.sector(next - 1), 8) as usize;
-        }
-        chain
+        LeafChain { next, visited: vec![0u64; self.num_blocks.div_ceil(64)] }
+    }
+
+    pub(crate) fn next_block(&self, block: usize) -> usize {
+        be32(self.sector(block), 8) as usize
+    }
+
+    pub(crate) fn visit_block(&self, block: usize, emit: impl FnMut(Event)) -> Result<(), Error> {
+        parse_block(self.data, (block + 1) * SECTOR + HEAD, SECTOR - HEAD, emit)
     }
 
     /// Parse every leaf block in parallel and return the useful events of
@@ -131,8 +134,35 @@ impl<'a> File<'a> {
         chain
             .par_iter()
             .with_min_len(16)
-            .map(|&b| parse_block(self.data, (b + 1) * SECTOR + HEAD, SECTOR - HEAD))
+            .map(|&b| {
+                let mut events = Vec::new();
+                self.visit_block(b, |ev| events.push(ev))?;
+                Ok(events)
+            })
             .collect()
+    }
+}
+
+// The cursor holds no mapped slices between batches.
+pub(crate) struct LeafChain {
+    next: usize,
+    visited: Vec<u64>,
+}
+
+impl LeafChain {
+    pub(crate) fn next(&mut self, file: &File<'_>) -> Option<usize> {
+        let block = self.next.checked_sub(1)?;
+        if block >= file.num_blocks {
+            return None;
+        }
+        let bit = 1 << (block % 64);
+        let word = &mut self.visited[block / 64];
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
+        self.next = file.next_block(block);
+        Some(block)
     }
 }
 
@@ -143,11 +173,10 @@ impl<'a> File<'a> {
 /// block at the first chunk whose top path value is past the one it wants.
 /// A chunk is visible to its reader only when no earlier chunk in the block
 /// had a larger top path value; that is checked here.
-fn parse_block(file: &[u8], base: usize, len: usize) -> Result<Vec<Event>, Error> {
+fn parse_block(file: &[u8], base: usize, len: usize, mut out: impl FnMut(Event)) -> Result<(), Error> {
     let pl = &file[base..base + len];
     let end = len;
     let at = |i: usize| -> u8 { if i < end { pl[i] } else { 0 } };
-    let mut out = Vec::new();
     let mut path: Vec<(u32, u8)> = Vec::with_capacity(16);
     let mut running_max: u32 = 0;
     let mut p = 0usize;
@@ -421,7 +450,7 @@ fn parse_block(file: &[u8], base: usize, len: usize) -> Result<Vec<Event>, Error
                     ev.path[i] = e.0;
                     ev.plen[i] = e.1;
                 }
-                out.push(ev);
+                out(ev);
             }
         };
         emit(typ, &mut path, &mut running_max);
@@ -430,5 +459,5 @@ fn parse_block(file: &[u8], base: usize, len: usize) -> Result<Vec<Event>, Error
             delayed_pops -= 1;
         }
     }
-    Ok(out)
+    Ok(())
 }

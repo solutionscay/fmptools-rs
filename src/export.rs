@@ -3,12 +3,84 @@
 //! SQLite, JSON and CSV export, and the naming rule they share.
 
 use crate::json::Gen;
-use crate::Table;
+use crate::{Table, TableIndex};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Sqlite,
+    Json,
+    Csv,
+}
+
+/// Export one mapped database without collecting its decoded tables.
+pub fn export_file(input: &Path, format: Format, out: &Path, progress: bool) -> Result<(), BoxError> {
+    let map = crate::map_file(input)?;
+    let source = Source::Stream(TableIndex::scan(crate::Image::Mapped(map))?, progress);
+    match format {
+        Format::Sqlite => sqlite(source, out),
+        Format::Json => json(source, out),
+        Format::Csv => csv(source, out),
+    }
+}
+
+// The public slice writers and the CLI share the same output code.
+enum Source<'a> {
+    Slice(&'a [Table]),
+    Stream(TableIndex<'a>, bool),
+}
+
+impl Source<'_> {
+    fn names(&self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Slice(tables) => table_names(tables),
+            Self::Stream(index, _) => unique_names(index.tables.iter().map(|(_, n, _)| n.as_slice())),
+        }
+    }
+
+    fn write(
+        self,
+        mut write: impl FnMut(usize, &Table) -> Result<(), BoxError> + Send,
+    ) -> Result<(), BoxError> {
+        match self {
+            Self::Slice(tables) => {
+                for (i, t) in tables.iter().enumerate() {
+                    write(i, t)?;
+                }
+            }
+            Self::Stream(mut index, progress) => {
+                let total = index.tables.len();
+                if total == 0 {
+                    return Ok(());
+                }
+                let mut current = index.decode(0)?;
+                for i in 0..total {
+                    // join waits for both tasks. No second table can queue up.
+                    let (written, next) = rayon::join(
+                        || {
+                            write(i, &current)?;
+                            if progress {
+                                let rows = current.values.last().map_or(0, |v| v.row);
+                                eprintln!("[{}/{}] {}: {rows} rows", i + 1, total, current.name_str());
+                            }
+                            drop(current);
+                            Ok::<_, BoxError>(())
+                        },
+                        || (i + 1 < total).then(|| index.decode(i + 1)),
+                    );
+                    written?;
+                    let Some(next) = next else { break };
+                    current = next?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The form in which two names collide in SQLite: ASCII letters fold to lower
 /// case (SQLite folds only ASCII) and a space equals '_' (the SQLite export
@@ -75,9 +147,13 @@ fn sql_ident(name: &[u8]) -> String {
 /// Same document as fmp2json, but tables and columns carry the names of
 /// `unique_names`, so a row never has two keys with the same name.
 pub fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    let table_names = table_names(tables);
-    let mut w: Box<dyn Write> = if out == Path::new("-") {
-        Box::new(std::io::stdout().lock())
+    json(Source::Slice(tables), out)
+}
+
+fn json(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
+    let table_names = source.names();
+    let mut w: Box<dyn Write + Send> = if out == Path::new("-") {
+        Box::new(std::io::stdout())
     } else {
         Box::new(std::fs::File::create(out)?)
     };
@@ -85,7 +161,8 @@ pub fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
     let mut buf = Vec::with_capacity(CHUNK + 4096);
     let mut g = Gen::new(&mut buf);
     g.array_open();
-    for (t, tname) in tables.iter().zip(&table_names) {
+    source.write(|i, t| {
+        let tname = &table_names[i];
         let labels = column_labels(t);
         g.map_open();
         g.string(b"name");
@@ -119,7 +196,9 @@ pub fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
         }
         g.array_close();
         g.map_close();
-    }
+        g.drain_to(&mut w, CHUNK)?;
+        Ok(())
+    })?;
     g.array_close();
     g.drain_to(&mut w, 0)?;
     w.flush()?;
@@ -130,67 +209,78 @@ pub fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
 /// column names become '_'. Table and column names come from
 /// `unique_names`. All inserts go in one transaction.
 pub fn write_sqlite(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    let table_names = table_names(tables);
+    sqlite(Source::Slice(tables), out)
+}
+
+fn sqlite(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
+    let table_names = source.names();
     if out.exists() {
         std::fs::remove_file(out)?;
     }
-    let db = rusqlite::Connection::open(out)?;
+    let mut db = rusqlite::Connection::open(out)?;
     db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = 0; BEGIN;")?;
-    for (t, tname) in tables.iter().zip(&table_names) {
-        if t.columns.is_empty() {
-            eprintln!("Skipping table \"{}\": no columns", t.name_str());
-            continue;
-        }
-        let name = sql_ident(tname);
-        let labels = column_labels(t);
-        let cols: Vec<String> = t
-            .columns
-            .iter()
-            .map(|c| sql_ident(&labels[c.index as usize - 1]).replace(' ', "_"))
-            .collect();
-        let create = format!(
-            "CREATE TABLE \"{name}\" ({});",
-            cols.iter().map(|c| format!("\"{c}\" TEXT")).collect::<Vec<_>>().join(", ")
-        );
-        let insert = format!(
-            "INSERT INTO \"{name}\" ({}) VALUES ({});",
-            cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),
-            t.columns.iter().map(|c| format!("?{}", c.index)).collect::<Vec<_>>().join(", ")
-        );
-        db.execute_batch(&create)?;
-        let mut stmt = db.prepare(&insert)?;
-        let mut last_row = 0;
-        for v in &t.values {
-            if v.row != last_row && last_row > 0 {
-                stmt.raw_execute()?;
-                stmt.clear_bindings();
-            }
-            let raw = t.text_of(v);
-            let text = std::str::from_utf8(raw)
-                .map(std::borrow::Cow::Borrowed)
-                .unwrap_or_else(|_| String::from_utf8_lossy(raw));
-            stmt.raw_bind_parameter(v.column as usize + 1, text.as_ref())?;
-            last_row = v.row;
-        }
-        if last_row > 0 {
-            stmt.raw_execute()?;
-        }
-    }
+    source.write(|i, t| sqlite_table(&mut db, &table_names[i], t))?;
     db.execute_batch("COMMIT;")?;
+    Ok(())
+}
+
+fn sqlite_table(db: &mut rusqlite::Connection, tname: &[u8], t: &Table) -> Result<(), BoxError> {
+    if t.columns.is_empty() {
+        eprintln!("Skipping table \"{}\": no columns", t.name_str());
+        return Ok(());
+    }
+    let name = sql_ident(tname);
+    let labels = column_labels(t);
+    let cols: Vec<String> = t
+        .columns
+        .iter()
+        .map(|c| sql_ident(&labels[c.index as usize - 1]).replace(' ', "_"))
+        .collect();
+    let create = format!(
+        "CREATE TABLE \"{name}\" ({});",
+        cols.iter().map(|c| format!("\"{c}\" TEXT")).collect::<Vec<_>>().join(", ")
+    );
+    let insert = format!(
+        "INSERT INTO \"{name}\" ({}) VALUES ({});",
+        cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),
+        t.columns.iter().map(|c| format!("?{}", c.index)).collect::<Vec<_>>().join(", ")
+    );
+    db.execute_batch(&create)?;
+    let mut stmt = db.prepare(&insert)?;
+    let mut last_row = 0;
+    for v in &t.values {
+        if v.row != last_row && last_row > 0 {
+            stmt.raw_execute()?;
+            stmt.clear_bindings();
+        }
+        let raw = t.text_of(v);
+        let text = std::str::from_utf8(raw)
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|_| String::from_utf8_lossy(raw));
+        stmt.raw_bind_parameter(v.column as usize + 1, text.as_ref())?;
+        last_row = v.row;
+    }
+    if last_row > 0 {
+        stmt.raw_execute()?;
+    }
     Ok(())
 }
 
 /// One CSV file per table: a header of column names, then one line per row.
 /// Column names and file names come from `unique_names`.
 pub fn write_csv(tables: &[Table], out: &Path) -> Result<(), BoxError> {
+    csv(Source::Slice(tables), out)
+}
+
+fn csv(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
     std::fs::create_dir_all(out)?;
-    let safe: Vec<Vec<u8>> = table_names(tables)
+    let safe: Vec<Vec<u8>> = source.names()
         .iter()
         .map(|n| n.iter().map(|&b| if matches!(b, b'/' | b'\\' | 0) { b'_' } else { b }).collect())
         .collect();
     let file_names = unique_names(safe.iter().map(|n| n.as_slice()));
-    for (t, fname) in tables.iter().zip(&file_names) {
-        let fname = String::from_utf8_lossy(fname);
+    source.write(|i, t| {
+        let fname = String::from_utf8_lossy(&file_names[i]);
         let labels = column_labels(t);
         let mut buf = Vec::new();
         // map column index -> position in the header
@@ -230,8 +320,8 @@ pub fn write_csv(tables: &[Table], out: &Path) -> Result<(), BoxError> {
             flush(&mut buf, &mut row);
         }
         std::fs::write(out.join(format!("{fname}.csv")), &buf)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn csv_field(buf: &mut Vec<u8>, s: &[u8]) {

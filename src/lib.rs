@@ -3,11 +3,8 @@
 // FMP Tools is Copyright (c) 2020 Evan Miller. MIT License; see LICENSE.
 //! Read the tables, columns and values of FileMaker .fmp12 and .fp7 files.
 //!
-//! Design: one sequential pass over the sector headers finds the chain of
-//! leaf blocks. The blocks are then decoded in parallel into small event
-//! records. Each table replays its events through the same state machine as
-//! fmptools (in parallel over tables), and the text conversion of the values
-//! runs in parallel at the end.
+//! Export indexes leaf runs once, then decodes each table in chain order.
+//! Block parsing and SCSU conversion run in parallel.
 
 pub mod export;
 pub mod format;
@@ -118,33 +115,140 @@ pub fn map_file(path: &std::path::Path) -> Result<memmap2::Mmap, Error> {
     Ok(unsafe { memmap2::Mmap::map(&f)? })
 }
 
-/// Read every table of a database image.
-pub fn read_tables(data: &[u8]) -> Result<Vec<Table>, Error> {
-    let file = File::open(data)?;
-    let blocks = file.events()?;
+/// A run follows leaf links. Adjacent leaves need not be adjacent on disk.
+struct Run {
+    first: usize,
+    len: usize,
+}
 
-    // bucket the events by top path value, keeping chain order
-    let mut catalog: Vec<&Event> = Vec::new();
-    let mut by_table: HashMap<u32, Vec<&Event>> = HashMap::new();
-    for ev in blocks.iter().flatten() {
-        let p0 = ev.path[0];
-        if p0 == 3 {
-            catalog.push(ev);
+#[derive(Default)]
+struct Blocks {
+    runs: Vec<Run>,
+    last: Option<usize>,
+}
+
+impl Blocks {
+    fn record(&mut self, position: usize, block: usize) {
+        if self.last.is_some_and(|last| last + 1 == position) {
+            self.runs.last_mut().unwrap().len += 1;
         } else {
-            by_table.entry(p0).or_default().push(ev);
+            self.runs.push(Run { first: block, len: 1 });
+        }
+        self.last = Some(position);
+    }
+}
+
+enum Image<'a> {
+    Borrowed(&'a [u8]),
+    Mapped(memmap2::Mmap),
+}
+
+impl Image<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Mapped(map) => map,
         }
     }
 
-    let tables = list_tables(data, &catalog);
-    let empty = Vec::new();
-    let out: Vec<Table> = tables
-        .into_par_iter()
-        .map(|(index, name)| {
-            let evs = by_table.get(&(index + 128)).unwrap_or(&empty);
-            read_table(data, index, name, evs)
-        })
-        .collect();
-    Ok(out)
+    fn release_pages(&mut self) {
+        #[cfg(unix)]
+        if let Self::Mapped(map) = self {
+            // SAFETY: exclusive access, no slices into the map survive this
+            // call. The read-only file is unchanged, so faults reload its bytes.
+            unsafe {
+                let _ = map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+            }
+        }
+    }
+}
+
+struct TableIndex<'a> {
+    image: Image<'a>,
+    tables: Vec<(u32, Vec<u8>, Blocks)>,
+}
+
+impl<'a> TableIndex<'a> {
+    fn scan(mut image: Image<'a>) -> Result<Self, Error> {
+        let mut chain = File::open(image.bytes())?.leaves();
+        let mut catalog = Vec::new();
+        let mut blocks = HashMap::<u32, Blocks>::new();
+        let mut position = 0;
+        // Release mapped pages every 64 MiB of leaves, even if the host
+        // has enough free RAM to keep the entire input resident.
+        'scan: loop {
+            let file = File::open(image.bytes())?;
+            for _ in 0..16_384 {
+                let Some(block) = chain.next(&file) else {
+                    break 'scan;
+                };
+                // Visible top keys are nondecreasing within each block.
+                let mut previous = None;
+                file.visit_block(block, |ev| {
+                    let key = ev.path[0];
+                    if key == 3 {
+                        catalog.push(ev);
+                    } else if previous != Some(key) {
+                        blocks.entry(key).or_default().record(position, block);
+                        previous = Some(key);
+                    }
+                })?;
+                position += 1;
+            }
+            image.release_pages();
+        }
+        let tables = list_tables(image.bytes(), &catalog)
+            .into_iter()
+            .map(|(index, name)| {
+                let leaves = blocks.remove(&(index + 128)).unwrap_or_default();
+                (index, name, leaves)
+            })
+            .collect();
+        image.release_pages();
+        Ok(Self { image, tables })
+    }
+
+    fn decode(&mut self, i: usize) -> Result<Table, Error> {
+        let (index, name, blocks) = &self.tables[i];
+        let file = File::open(self.image.bytes())?;
+        let mut reader = Reader::new(file.data);
+        // Bound temporary events even for a single large table. Restore chain
+        // order before replay so values can span blocks and batches.
+        let mut leaves = blocks.runs.iter().flat_map(|run| {
+            std::iter::successors(Some(run.first), |&b| file.next_block(b).checked_sub(1))
+                .take(run.len)
+        });
+        loop {
+            let batch: Vec<_> = leaves.by_ref().take(256).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let events: Result<Vec<_>, Error> = batch
+                .par_iter()
+                .map(|&block| {
+                    let mut events = Vec::new();
+                    file.visit_block(block, |ev| {
+                        if ev.path[0] == index + 128 {
+                            events.push(ev);
+                        }
+                    })?;
+                    Ok(events)
+                })
+                .collect();
+            for ev in events?.into_iter().flatten() {
+                reader.process(&ev);
+            }
+        }
+        let table = reader.finish(*index, name.clone());
+        self.image.release_pages();
+        Ok(table)
+    }
+}
+
+/// Collect all tables for callers that need the complete database image.
+pub fn read_tables(data: &[u8]) -> Result<Vec<Table>, Error> {
+    let mut index = TableIndex::scan(Image::Borrowed(data))?;
+    (0..index.tables.len()).map(|i| index.decode(i)).collect()
 }
 
 /// fmptools `name_chunk`: does the event carry part of an object name?
@@ -191,7 +295,7 @@ fn grow(cols: &mut Vec<Column>, index: u32) -> &mut Column {
     &mut cols[index as usize - 1]
 }
 
-fn list_tables(data: &[u8], catalog: &[&Event]) -> Vec<(u32, Vec<u8>)> {
+fn list_tables(data: &[u8], catalog: &[Event]) -> Vec<(u32, Vec<u8>)> {
     let mut tables: Vec<Column> = Vec::new();
     for ev in catalog {
         if ev.level >= 4 && ev.p(1) == 16 && ev.p(2) == 5 && ev.p(3) >= 128 {
@@ -207,14 +311,6 @@ fn list_tables(data: &[u8], catalog: &[&Event]) -> Vec<(u32, Vec<u8>)> {
         }
     }
     tables.into_iter().filter(|t| t.index != 0).map(|t| (t.index, t.name)).collect()
-}
-
-/// A value whose text is not converted yet: a list of repetitions, each
-/// with the separators that come before it and its raw bytes.
-struct RawValue {
-    row: u32,
-    column: u32,
-    parts: std::ops::Range<usize>,
 }
 
 struct Part {
@@ -233,7 +329,8 @@ struct Reader<'a> {
     arena: Vec<u8>,
     parts: Vec<Part>,
     value_parts_start: usize,
-    values: Vec<RawValue>,
+    // Until conversion, start and end index parts instead of UTF-8 bytes.
+    values: Vec<Value>,
 }
 
 impl<'a> Reader<'a> {
@@ -254,10 +351,11 @@ impl<'a> Reader<'a> {
         }
         self.finish_repetition();
         self.have_value = false;
-        self.values.push(RawValue {
+        self.values.push(Value {
             row: self.current_row,
             column: self.last_column - 1,
-            parts: self.value_parts_start..self.parts.len(),
+            start: self.value_parts_start,
+            end: self.parts.len(),
         });
         self.value_parts_start = self.parts.len();
     }
@@ -343,71 +441,78 @@ impl<'a> Reader<'a> {
         self.last_column = column_index;
         self.last_repetition = repetition;
     }
-}
 
-fn read_table(data: &[u8], index: u32, name: Vec<u8>, evs: &[&Event]) -> Table {
-    let mut r = Reader {
-        data,
-        current_row: 0,
-        last_row: 0,
-        last_column: 0,
-        last_repetition: 0,
-        have_value: false,
-        columns: Vec::new(),
-        arena: Vec::new(),
-        parts: Vec::new(),
-        value_parts_start: 0,
-        values: Vec::new(),
-    };
-    for ev in evs {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            current_row: 0,
+            last_row: 0,
+            last_column: 0,
+            last_repetition: 0,
+            have_value: false,
+            columns: Vec::new(),
+            arena: Vec::new(),
+            parts: Vec::new(),
+            value_parts_start: 0,
+            values: Vec::new(),
+        }
+    }
+
+    fn process(&mut self, ev: &Event) {
         if ev.level >= 4 && ev.p(1) == 3 && ev.p(2) == 5 {
             if let Some(first) = name_chunk(ev, 4) {
                 let ci = ev.p(3);
                 if ci == 0 || ci > MAX_INDEX {
-                    continue;
+                    return;
                 }
-                let c = grow(&mut r.columns, ci);
-                append_name(&mut c.name, first, data_of(data, ev));
+                let c = grow(&mut self.columns, ci);
+                append_name(&mut c.name, first, data_of(self.data, ev));
                 c.index = ci;
-                continue;
+                return;
             }
         }
         if (ev.level == 4 || ev.level == 5) && ev.p(1) == 3 && ev.p(2) == 5 {
-            continue; // other column metadata
+            return; // other column metadata
         }
-        r.process_value(ev);
+        self.process_value(ev);
     }
-    r.flush();
 
-    let Reader { arena, parts, values: raw, columns, .. } = r;
-    // convert the text in parallel, one output buffer per batch of values
-    let batches: Vec<(Vec<u8>, Vec<Value>)> = raw
-        .par_chunks(4096)
-        .map(|batch| {
-            let mut text = Vec::new();
-            let mut vals = Vec::with_capacity(batch.len());
-            for v in batch {
-                let start = text.len();
-                for part in &parts[v.parts.clone()] {
-                    text.extend(std::iter::repeat(REPETITION_SEPARATOR).take(part.seps as usize));
-                    let raw = &arena[part.raw.clone()];
-                    scsu::convert(XOR, raw, &mut text, 4 * raw.len() + 1);
+    fn finish(mut self, index: u32, name: Vec<u8>) -> Table {
+        self.flush();
+
+        let Reader { arena, parts, mut values, columns, .. } = self;
+        const BATCH: usize = 4096;
+        let batches: Vec<Vec<u8>> = values
+            .par_chunks_mut(BATCH)
+            .map(|batch| {
+                let mut text = Vec::new();
+                for v in batch {
+                    let start = text.len();
+                    for part in &parts[v.start..v.end] {
+                        text.extend(std::iter::repeat(REPETITION_SEPARATOR).take(part.seps as usize));
+                        let raw = &arena[part.raw.clone()];
+                        scsu::convert(XOR, raw, &mut text, 4 * raw.len() + 1);
+                    }
+                    v.start = start;
+                    v.end = text.len();
                 }
-                vals.push(Value { row: v.row, column: v.column, start, end: text.len() });
+                text
+            })
+            .collect();
+        drop((arena, parts));
+        let mut batches = batches.into_iter();
+        let mut text = batches.next().unwrap_or_default();
+        text.reserve_exact(batches.as_slice().iter().map(Vec::len).sum());
+        for (bytes, batch) in batches.zip(values.chunks_mut(BATCH).skip(1)) {
+            for v in batch {
+                v.start += text.len();
+                v.end += text.len();
             }
-            (text, vals)
-        })
-        .collect();
-    let total: usize = batches.iter().map(|b| b.0.len()).sum();
-    let mut text = Vec::with_capacity(total);
-    let mut values = Vec::with_capacity(raw.len());
-    for (t, vals) in batches {
-        let off = text.len();
-        text.extend_from_slice(&t);
-        values.extend(vals.into_iter().map(|v| Value { start: v.start + off, end: v.end + off, ..v }));
+            text.extend_from_slice(&bytes);
+        }
+        let named: Vec<Column> = columns.iter().filter(|c| c.index != 0).cloned().collect();
+        Table { index, name, columns: named, value_columns: columns, values, text }
     }
-    let named: Vec<Column> = columns.iter().filter(|c| c.index != 0).cloned().collect();
-    Table { index, name, columns: named, value_columns: columns, values, text }
 }
 
 #[cfg(test)]
@@ -458,12 +563,15 @@ mod tests {
         b.chunk(&[130, 3, 5, 1], 16, "A");
         b.chunk(&[130, 5, 1], 1, "x");
 
-        let catalog: Vec<&Event> = b.events.iter().filter(|e| e.path[0] == 3).collect();
+        let catalog: Vec<_> = b.events.iter().copied().filter(|e| e.path[0] == 3).collect();
         list_tables(&b.data, &catalog)
             .into_iter()
             .map(|(index, name)| {
-                let evs: Vec<&Event> = b.events.iter().filter(|e| e.path[0] == index + 128).collect();
-                read_table(&b.data, index, name, &evs)
+                let mut reader = Reader::new(&b.data);
+                for ev in b.events.iter().filter(|e| e.path[0] == index + 128) {
+                    reader.process(ev);
+                }
+                reader.finish(index, name)
             })
             .collect()
     }
