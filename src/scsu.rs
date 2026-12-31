@@ -48,7 +48,7 @@ fn extended_offset(h: u8, l: u8) -> u32 {
 
 /// Decode `src` and append UTF-8 to `out`, writing at most `budget` bytes.
 /// Returns the number of bytes written.
-pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
+pub fn decode(src: &[u8], xor: u8, out: &mut Vec<u8>, budget: usize) -> usize {
     let mut dynw = DYNAMIC_WINDOWS;
     let mut i = 0usize;
     let n = src.len();
@@ -59,15 +59,28 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
     let mut active: usize = 0;
     let mut last_u: u32 = 0;
     let start = out.len();
+    out.reserve(n.min(budget));
     while i < n && left > 0 {
-        let c = src[i];
+        // fast path: printable ASCII outside of Unicode and quote modes
+        if !unicode && shift == 0 {
+            let run = src[i..].iter().take(left).take_while(|&&b| matches!(b ^ xor, 0x20..=0x7F)).count();
+            if run > 0 {
+                out.extend(src[i..i + run].iter().map(|b| b ^ xor));
+                i += run;
+                left -= run;
+                last_u = (src[i - 1] ^ xor) as u32;
+                high = 0;
+                continue;
+            }
+        }
+        let c = src[i] ^ xor;
         i += 1;
         let rem = n - i;
         let u: u32;
         if unicode {
             if c == UQU {
                 if rem >= 2 {
-                    u = ((src[i] as u32) << 8) + src[i + 1] as u32;
+                    u = (((src[i] ^ xor) as u32) << 8) + (src[i + 1] ^ xor) as u32;
                     i += 2;
                 } else {
                     break;
@@ -79,7 +92,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
             } else if (UD0..=UD7).contains(&c) {
                 if rem >= 1 {
                     active = (c - UD0) as usize;
-                    dynw[active] = offset_table(src[i]);
+                    dynw[active] = offset_table(src[i] ^ xor);
                     i += 1;
                     unicode = false;
                     continue;
@@ -88,8 +101,8 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
                 }
             } else if c == UDX {
                 if rem >= 2 {
-                    active = ((src[i] & 0xE0) >> 5) as usize;
-                    dynw[active] = extended_offset(src[i], src[i + 1]);
+                    active = (((src[i] ^ xor) & 0xE0) >> 5) as usize;
+                    dynw[active] = extended_offset(src[i] ^ xor, src[i + 1] ^ xor);
                     i += 2;
                     unicode = false;
                     continue;
@@ -97,7 +110,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
                     break;
                 }
             } else if rem >= 1 {
-                u = ((c as u32) << 8) + src[i] as u32;
+                u = ((c as u32) << 8) + (src[i] ^ xor) as u32;
                 i += 1;
             } else {
                 break;
@@ -111,7 +124,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
             continue;
         } else if c == SQU {
             if rem >= 2 {
-                u = ((src[i] as u32) << 8) + src[i + 1] as u32;
+                u = (((src[i] ^ xor) as u32) << 8) + (src[i + 1] ^ xor) as u32;
                 i += 2;
             } else {
                 break;
@@ -125,7 +138,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
         } else if (SD0..=SD7).contains(&c) {
             if rem >= 1 {
                 active = (c - SD0) as usize;
-                dynw[active] = offset_table(src[i]);
+                dynw[active] = offset_table(src[i] ^ xor);
                 i += 1;
                 continue;
             } else {
@@ -133,8 +146,8 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
             }
         } else if c == SDX {
             if rem >= 2 {
-                active = ((src[i] & 0xE0) >> 5) as usize;
-                dynw[active] = extended_offset(src[i], src[i + 1]);
+                active = (((src[i] ^ xor) & 0xE0) >> 5) as usize;
+                dynw[active] = extended_offset(src[i] ^ xor, src[i + 1] ^ xor);
                 i += 2;
                 continue;
             } else {
@@ -203,15 +216,9 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>, budget: usize) -> usize {
 /// fmptools `convert()`: XOR with the mask, drop leading spaces, decode SCSU
 /// into a buffer of `dst_len` bytes that must also hold a terminating NUL.
 pub fn convert(xor: u8, src: &[u8], out: &mut Vec<u8>, dst_len: usize) {
-    let tmp: Vec<u8>;
-    let mut s = src;
-    if xor != 0 {
-        tmp = src.iter().map(|b| b ^ xor).collect();
-        s = &tmp;
-    }
-    let skip = s.iter().take_while(|&&b| b == b' ').count();
+    let skip = src.iter().take_while(|&&b| b ^ xor == b' ').count();
     let start = out.len();
-    let written = decode(&s[skip..], out, dst_len);
+    let written = decode(&src[skip..], xor, out, dst_len);
     if written == dst_len && dst_len > 0 {
         out.truncate(start + dst_len - 1);
     }

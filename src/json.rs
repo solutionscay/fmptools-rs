@@ -119,6 +119,15 @@ impl<'a> Gen<'a> {
         self.final_newline();
     }
 
+    /// Write out what is buffered once it passes `limit` bytes.
+    pub fn drain_to<W: std::io::Write>(&mut self, w: &mut W, limit: usize) -> std::io::Result<()> {
+        if self.out.len() >= limit {
+            w.write_all(self.out)?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+
     pub fn map_open(&mut self) {
         self.open(b'{', State::MapStart)
     }

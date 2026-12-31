@@ -54,7 +54,11 @@ fn main() -> ExitCode {
                 Some(n) => jobs = n,
                 None => return usage_error("--jobs needs a number"),
             },
-            _ if a.starts_with("--jobs=") => match a[7..].parse() {
+            _ if a.starts_with("--jobs=") || (a.starts_with("-j") && a.len() > 2) => match a
+                .trim_start_matches("--jobs=")
+                .trim_start_matches("-j")
+                .parse()
+            {
                 Ok(n) => jobs = n,
                 Err(_) => return usage_error("--jobs needs a number"),
             },
@@ -175,7 +179,13 @@ fn export(format: Format, input: &Path, out: &Path) -> Result<(), BoxError> {
 
 /// Same document as fmp2json.
 fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
-    let mut buf = Vec::new();
+    let mut w: Box<dyn Write> = if out == Path::new("-") {
+        Box::new(std::io::stdout().lock())
+    } else {
+        Box::new(std::fs::File::create(out)?)
+    };
+    const CHUNK: usize = 1 << 20;
+    let mut buf = Vec::with_capacity(CHUNK + 4096);
     let mut g = Gen::new(&mut buf);
     g.array_open();
     for t in tables {
@@ -200,9 +210,10 @@ fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
                     g.map_close();
                 }
                 g.map_open();
+                g.drain_to(&mut w, CHUNK)?;
             }
             g.string(&t.value_columns[v.column as usize].name);
-            g.string(&v.text);
+            g.string(t.text_of(v));
             last_row = v.row;
         }
         if last_row != 0 {
@@ -212,11 +223,8 @@ fn write_json(tables: &[Table], out: &Path) -> Result<(), BoxError> {
         g.map_close();
     }
     g.array_close();
-    if out == Path::new("-") {
-        std::io::stdout().lock().write_all(&buf)?;
-    } else {
-        std::fs::write(out, &buf)?;
-    }
+    g.drain_to(&mut w, 0)?;
+    w.flush()?;
     Ok(())
 }
 
@@ -252,9 +260,10 @@ fn write_sqlite(tables: &[Table], out: &Path) -> Result<(), BoxError> {
                 stmt.raw_execute()?;
                 stmt.clear_bindings();
             }
-            let text = std::str::from_utf8(&v.text)
+            let raw = t.text_of(v);
+            let text = std::str::from_utf8(raw)
                 .map(std::borrow::Cow::Borrowed)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&v.text));
+                .unwrap_or_else(|_| String::from_utf8_lossy(raw));
             stmt.raw_bind_parameter(v.column as usize + 1, text.as_ref())?;
             last_row = v.row;
         }
@@ -305,7 +314,7 @@ fn write_csv(tables: &[Table], out: &Path) -> Result<(), BoxError> {
             }
             let p = pos[v.column as usize];
             if p != usize::MAX {
-                row[p] = Some(&v.text);
+                row[p] = Some(t.text_of(v));
             }
             last_row = v.row;
         }

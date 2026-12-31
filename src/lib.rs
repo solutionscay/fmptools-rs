@@ -79,7 +79,9 @@ pub struct Value {
     pub row: u32,
     /// Position in `Table::value_columns` (column index - 1).
     pub column: u32,
-    pub text: Vec<u8>,
+    /// Byte range of the UTF-8 text in `Table::text`.
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -92,9 +94,16 @@ pub struct Table {
     pub value_columns: Vec<Column>,
     /// Values in delivery order.
     pub values: Vec<Value>,
+    /// Text of all values.
+    pub text: Vec<u8>,
 }
 
 impl Table {
+    #[inline]
+    pub fn text_of(&self, v: &Value) -> &[u8] {
+        &self.text[v.start..v.end]
+    }
+
     pub fn name_str(&self) -> String {
         String::from_utf8_lossy(&self.name).into_owned()
     }
@@ -369,20 +378,33 @@ fn read_table(data: &[u8], index: u32, name: Vec<u8>, evs: &[&Event]) -> Table {
     }
     r.flush();
 
-    let Reader { arena, parts, values, columns, .. } = r;
-    let values: Vec<Value> = values
-        .par_iter()
-        .with_min_len(256)
-        .map(|v| {
+    let Reader { arena, parts, values: raw, columns, .. } = r;
+    // convert the text in parallel, one output buffer per batch of values
+    let batches: Vec<(Vec<u8>, Vec<Value>)> = raw
+        .par_chunks(4096)
+        .map(|batch| {
             let mut text = Vec::new();
-            for part in &parts[v.parts.clone()] {
-                text.extend(std::iter::repeat(REPETITION_SEPARATOR).take(part.seps as usize));
-                let raw = &arena[part.raw.clone()];
-                scsu::convert(XOR, raw, &mut text, 4 * raw.len() + 1);
+            let mut vals = Vec::with_capacity(batch.len());
+            for v in batch {
+                let start = text.len();
+                for part in &parts[v.parts.clone()] {
+                    text.extend(std::iter::repeat(REPETITION_SEPARATOR).take(part.seps as usize));
+                    let raw = &arena[part.raw.clone()];
+                    scsu::convert(XOR, raw, &mut text, 4 * raw.len() + 1);
+                }
+                vals.push(Value { row: v.row, column: v.column, start, end: text.len() });
             }
-            Value { row: v.row, column: v.column, text }
+            (text, vals)
         })
         .collect();
+    let total: usize = batches.iter().map(|b| b.0.len()).sum();
+    let mut text = Vec::with_capacity(total);
+    let mut values = Vec::with_capacity(raw.len());
+    for (t, vals) in batches {
+        let off = text.len();
+        text.extend_from_slice(&t);
+        values.extend(vals.into_iter().map(|v| Value { start: v.start + off, end: v.end + off, ..v }));
+    }
     let named: Vec<Column> = columns.iter().filter(|c| c.index != 0).cloned().collect();
-    Table { index, name, columns: named, value_columns: columns, values }
+    Table { index, name, columns: named, value_columns: columns, values, text }
 }
