@@ -2,13 +2,12 @@
 // tools of FMP Tools, Copyright (c) 2020 Evan Miller. MIT License.
 
 use fmptools::export::{export_file, Format};
-use std::io::IsTerminal;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Usage: fmptools <sqlite|json|csv> [-j N] [-o OUTPUT] INPUT...
+Usage: fmptools <sqlite|json|csv> [-q] [-j N] [-o OUTPUT] INPUT...
 
 Export the tables of FileMaker .fmp12/.fp7 files.
 
@@ -19,6 +18,7 @@ INPUT is a file or a folder (its .fmp12 and .fp7 files are used).
                      With more inputs: the output folder (default: .).
                      Each input gives <name>.db, <name>.json or <name>/.
   -j, --jobs N       Number of threads (default: all cores).
+  -q, --quiet        Hide progress on stderr. Errors still print.
   -h, --help         Show this help.
 
 Output files that exist are replaced. CSV gives one <table>.csv per table.";
@@ -27,6 +27,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut format = None;
     let mut output: Option<PathBuf> = None;
+    let mut progress = true;
     let mut jobs: usize = 0;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut it = args.into_iter();
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
                 println!("https://github.com/evanmiller/fmptools");
                 return ExitCode::SUCCESS;
             }
+            "-q" | "--quiet" => progress = false,
             "-o" | "--output" => output = it.next().map(PathBuf::from),
             "-j" | "--jobs" => match it.next().and_then(|v| v.parse().ok()) {
                 Some(n) => jobs = n,
@@ -117,7 +119,6 @@ fn main() -> ExitCode {
     }
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().expect("thread pool");
-    let progress = std::io::stderr().is_terminal();
     let failures: usize = pool.install(|| {
         targets
             .par_iter()
