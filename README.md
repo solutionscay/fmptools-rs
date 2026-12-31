@@ -18,8 +18,17 @@ can convert files that are larger than the available RAM.
 If you give more than one input, or a folder, `-o` is an output folder. Each
 input gives `<name>.db`, `<name>.json` or `<name>/`. The default output folder
 is the current folder. Existing output files are replaced. Use `-j N` to set
-the number of threads. The default is all cores. When stderr is a terminal,
-each completed table shows its name, row count and position in the file.
+the number of threads. The default is all cores.
+
+Progress goes to stderr, including when you redirect it to a file or pipe.
+Each line names the input file. The first line marks the start of the scan.
+The next shows the table count and scan time. Every 30 seconds during a
+long decode or write, the tool reports the table name, rows processed in
+that step and elapsed time. Each completed table shows its position
+`[i/n]`, name, row count and elapsed time.
+
+Use `-q` or `--quiet` to hide progress. Errors still go to stderr.
+With `json -o -`, stdout contains only JSON.
 
 ## Names that collide
 

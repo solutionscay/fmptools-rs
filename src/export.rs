@@ -2,11 +2,16 @@
 // fmp2json of FMP Tools, Copyright (c) 2020 Evan Miller. MIT License.
 //! SQLite, JSON and CSV export, and the naming rule they share.
 
+mod progress;
+
+use self::progress::Progress;
 use crate::json::Gen;
 use crate::{Table, TableIndex};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -19,19 +24,40 @@ pub enum Format {
 
 /// Export one mapped database without collecting its decoded tables.
 pub fn export_file(input: &Path, format: Format, out: &Path, progress: bool) -> Result<(), BoxError> {
+    if progress {
+        eprintln!("{}: scanning", input.display());
+    }
+    let start = Instant::now();
     let map = crate::map_file(input)?;
-    let source = Source::Stream(TableIndex::scan(crate::Image::Mapped(map))?, progress);
-    match format {
-        Format::Sqlite => sqlite(source, out),
-        Format::Json => json(source, out),
-        Format::Csv => csv(source, out),
+    let index = TableIndex::scan(crate::Image::Mapped(map))?;
+    if progress {
+        let count = index.tables.len();
+        let unit = if count == 1 { "table" } else { "tables" };
+        eprintln!(
+            "{}: index ready, {count} {unit} in {:.3}s",
+            input.display(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+    let export = |monitor| {
+        let source = Source::Stream(index, monitor);
+        match format {
+            Format::Sqlite => sqlite(source, out),
+            Format::Json => json(source, out),
+            Format::Csv => csv(source, out),
+        }
+    };
+    if progress {
+        Progress::monitor(input, |p| export(Some(p)))
+    } else {
+        export(None)
     }
 }
 
 // The public slice writers and the CLI share the same output code.
 enum Source<'a> {
     Slice(&'a [Table]),
-    Stream(TableIndex<'a>, bool),
+    Stream(TableIndex<'a>, Option<Progress<'a>>),
 }
 
 impl Source<'_> {
@@ -44,12 +70,12 @@ impl Source<'_> {
 
     fn write(
         self,
-        mut write: impl FnMut(usize, &Table) -> Result<(), BoxError> + Send,
+        mut write: impl FnMut(usize, &Table, &AtomicU32) -> Result<(), BoxError> + Send,
     ) -> Result<(), BoxError> {
         match self {
             Self::Slice(tables) => {
                 for (i, t) in tables.iter().enumerate() {
-                    write(i, t)?;
+                    write(i, t, &AtomicU32::new(0))?;
                 }
             }
             Self::Stream(mut index, progress) => {
@@ -57,20 +83,39 @@ impl Source<'_> {
                 if total == 0 {
                     return Ok(());
                 }
-                let mut current = index.decode(0)?;
+                let progress = progress.as_ref();
+                let mut decode = |i: usize| {
+                    let start = Instant::now();
+                    let rows = progress
+                        .map(|p| p.start("decoding", &index.tables[i].1, Duration::ZERO));
+                    let table = index.decode(i, rows.as_deref().unwrap_or(&AtomicU32::new(0)))?;
+                    Ok::<_, BoxError>((table, start.elapsed()))
+                };
+                let mut current = decode(0)?;
                 for i in 0..total {
                     // join waits for both tasks. No second table can queue up.
+                    let (table, decoded) = current;
                     let (written, next) = rayon::join(
                         || {
-                            write(i, &current)?;
-                            if progress {
-                                let rows = current.values.last().map_or(0, |v| v.row);
-                                eprintln!("[{}/{}] {}: {rows} rows", i + 1, total, current.name_str());
+                            let start = Instant::now();
+                            let rows = progress.map(|p| p.start("writing", &table.name, decoded));
+                            write(i, &table, rows.as_deref().unwrap_or(&AtomicU32::new(0)))?;
+                            drop(rows);
+                            if let Some(p) = progress {
+                                let count = table.values.last().map_or(0, |v| v.row);
+                                eprintln!(
+                                    "{}: [{}/{}] {}: {count} rows in {:.3}s",
+                                    p.file.display(),
+                                    i + 1,
+                                    total,
+                                    table.name_str(),
+                                    (decoded + start.elapsed()).as_secs_f64()
+                                );
                             }
-                            drop(current);
+                            drop(table);
                             Ok::<_, BoxError>(())
                         },
-                        || (i + 1 < total).then(|| index.decode(i + 1)),
+                        || (i + 1 < total).then(|| decode(i + 1)),
                     );
                     written?;
                     let Some(next) = next else { break };
@@ -161,7 +206,7 @@ fn json(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
     let mut buf = Vec::with_capacity(CHUNK + 4096);
     let mut g = Gen::new(&mut buf);
     g.array_open();
-    source.write(|i, t| {
+    source.write(|i, t, rows| {
         let tname = &table_names[i];
         let labels = column_labels(t);
         g.map_open();
@@ -183,6 +228,7 @@ fn json(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
             if v.row != last_row {
                 if last_row != 0 {
                     g.map_close();
+                    rows.store(last_row, Ordering::Relaxed);
                 }
                 g.map_open();
                 g.drain_to(&mut w, CHUNK)?;
@@ -193,6 +239,7 @@ fn json(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
         }
         if last_row != 0 {
             g.map_close();
+            rows.store(last_row, Ordering::Relaxed);
         }
         g.array_close();
         g.map_close();
@@ -219,12 +266,12 @@ fn sqlite(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
     }
     let mut db = rusqlite::Connection::open(out)?;
     db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = 0; BEGIN;")?;
-    source.write(|i, t| sqlite_table(&mut db, &table_names[i], t))?;
+    source.write(|i, t, rows| sqlite_table(&mut db, &table_names[i], t, rows))?;
     db.execute_batch("COMMIT;")?;
     Ok(())
 }
 
-fn sqlite_table(db: &mut rusqlite::Connection, tname: &[u8], t: &Table) -> Result<(), BoxError> {
+fn sqlite_table(db: &mut rusqlite::Connection, tname: &[u8], t: &Table, rows: &AtomicU32) -> Result<(), BoxError> {
     if t.columns.is_empty() {
         eprintln!("Skipping table \"{}\": no columns", t.name_str());
         return Ok(());
@@ -251,6 +298,7 @@ fn sqlite_table(db: &mut rusqlite::Connection, tname: &[u8], t: &Table) -> Resul
     for v in &t.values {
         if v.row != last_row && last_row > 0 {
             stmt.raw_execute()?;
+            rows.store(last_row, Ordering::Relaxed);
             stmt.clear_bindings();
         }
         let raw = t.text_of(v);
@@ -262,6 +310,7 @@ fn sqlite_table(db: &mut rusqlite::Connection, tname: &[u8], t: &Table) -> Resul
     }
     if last_row > 0 {
         stmt.raw_execute()?;
+        rows.store(last_row, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -279,7 +328,7 @@ fn csv(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
         .map(|n| n.iter().map(|&b| if matches!(b, b'/' | b'\\' | 0) { b'_' } else { b }).collect())
         .collect();
     let file_names = unique_names(safe.iter().map(|n| n.as_slice()));
-    source.write(|i, t| {
+    source.write(|i, t, rows| {
         let fname = String::from_utf8_lossy(&file_names[i]);
         let labels = column_labels(t);
         let mut buf = Vec::new();
@@ -309,6 +358,7 @@ fn csv(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
         for v in &t.values {
             if v.row != last_row && last_row != 0 {
                 flush(&mut buf, &mut row);
+                rows.store(last_row, Ordering::Relaxed);
             }
             let p = pos[v.column as usize];
             if p != usize::MAX {
@@ -318,6 +368,7 @@ fn csv(source: Source<'_>, out: &Path) -> Result<(), BoxError> {
         }
         if last_row != 0 {
             flush(&mut buf, &mut row);
+            rows.store(last_row, Ordering::Relaxed);
         }
         std::fs::write(out.join(format!("{fname}.csv")), &buf)?;
         Ok(())

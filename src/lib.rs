@@ -15,6 +15,7 @@ use format::{Event, File, T_REF_SIMPLE, T_SEGMENT};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const MAX_INDEX: u32 = 100_000;
 const NAME_SIZE: usize = 64;
@@ -208,7 +209,7 @@ impl<'a> TableIndex<'a> {
         Ok(Self { image, tables })
     }
 
-    fn decode(&mut self, i: usize) -> Result<Table, Error> {
+    fn decode(&mut self, i: usize, rows: &AtomicU32) -> Result<Table, Error> {
         let (index, name, blocks) = &self.tables[i];
         let file = File::open(self.image.bytes())?;
         let mut reader = Reader::new(file.data);
@@ -238,6 +239,7 @@ impl<'a> TableIndex<'a> {
             for ev in events?.into_iter().flatten() {
                 reader.process(&ev);
             }
+            rows.store(reader.current_row, Ordering::Relaxed);
         }
         let table = reader.finish(*index, name.clone());
         self.image.release_pages();
@@ -248,7 +250,8 @@ impl<'a> TableIndex<'a> {
 /// Collect all tables for callers that need the complete database image.
 pub fn read_tables(data: &[u8]) -> Result<Vec<Table>, Error> {
     let mut index = TableIndex::scan(Image::Borrowed(data))?;
-    (0..index.tables.len()).map(|i| index.decode(i)).collect()
+    let rows = AtomicU32::new(0);
+    (0..index.tables.len()).map(|i| index.decode(i, &rows)).collect()
 }
 
 /// fmptools `name_chunk`: does the event carry part of an object name?
